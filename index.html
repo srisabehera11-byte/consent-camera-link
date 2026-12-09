@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Consent Camera Link</title>
+<style>
+:root{font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#172033;background:#f4f6fb}
+*{box-sizing:border-box}body{margin:0;padding:24px}.wrap{max-width:760px;margin:35px auto}
+.card{background:white;border:1px solid #e1e6ef;border-radius:18px;padding:24px;box-shadow:0 8px 30px #18233a0b}
+h1{font-size:28px;margin:0 0 8px}p{line-height:1.55;color:#536078}
+button{border:0;border-radius:10px;padding:12px 17px;background:#2357d8;color:white;font-weight:650;font-size:15px;cursor:pointer}
+button.secondary{background:#e9eef8;color:#1c2a45}button:disabled{opacity:.5;cursor:not-allowed}
+input[type=text]{width:100%;padding:12px;border:1px solid #cbd3e1;border-radius:9px;font-size:15px}
+.notice{background:#fff7df;border:1px solid #f1d58a;padding:13px;border-radius:10px;color:#684b00}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:16px}
+video{width:100%;max-height:440px;background:#111;border-radius:12px;margin-top:14px}
+.hidden{display:none}.status{font-size:14px;color:#536078;margin-top:12px}.consent{display:flex;gap:10px;align-items:flex-start;margin:16px 0}.consent input{margin-top:5px}
+a{color:#2357d8;overflow-wrap:anywhere}.small{font-size:13px}.pill{display:inline-block;background:#eaf5ed;color:#176b36;padding:5px 9px;border-radius:20px;font-size:12px;font-weight:700}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card" id="hostView">
+    <h1>Consent Camera Link</h1>
+    <p>Create a private session link for a live camera and microphone share. The guest must see the consent notice, grant browser permission, and press the start button.</p>
+    <div class="notice"><strong>Privacy:</strong> This demo does not turn on a camera secretly. The guest sees what is being shared and can stop at any time. Use only with informed consent.</div>
+    <div class="row"><button id="createBtn">Create sharing link</button></div>
+    <div id="hostSession" class="hidden">
+      <p><strong>Share this link with your guest:</strong></p>
+      <input id="shareLink" type="text" readonly>
+      <div class="row"><button class="secondary" id="copyBtn">Copy link</button><span class="pill">Waiting for guest</span></div>
+      <p id="hostStatus" class="status">When the guest joins and agrees, their live camera will appear below.</p>
+      <video id="remoteVideo" autoplay playsinline controls class="hidden"></video>
+      <div class="row hidden" id="recordControls">
+        <button id="recordBtn">Start recording</button>
+        <button class="secondary" id="stopRecordBtn" disabled>Stop recording</button>
+      </div>
+      <p id="recordStatus" class="status"></p>
+      <a id="downloadLink" class="hidden" download="consented-session.webm">Download recording</a>
+      <div class="row"><button class="secondary" id="endBtn">End session</button></div>
+    </div>
+  </div>
+
+  <div class="card hidden" id="guestView">
+    <h1>Live camera and microphone sharing</h1>
+    <p>The person who sent you this link is requesting a live video and audio session.</p>
+    <div class="notice"><strong>Before you continue:</strong> If you choose to share, the other participant will be able to see your live camera and hear your microphone. They may record the session. Only continue if you understand and agree.</div>
+    <label class="consent"><input type="checkbox" id="agree"><span>I understand that my live camera and microphone will be shared with the session host, and I agree to participate.</span></label>
+    <div class="row"><button id="startShareBtn" disabled>Agree and start sharing</button></div>
+    <p class="small">Your browser will separately ask for camera and microphone permission. You can stop sharing at any time.</p>
+    <video id="selfVideo" autoplay playsinline muted class="hidden"></video>
+    <div class="row hidden" id="guestStopRow"><button class="secondary" id="stopShareBtn">Stop sharing and leave</button></div>
+  </div>
+  <p id="globalStatus" class="status"></p>
+</div>
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const socket = io();
+const params = new URLSearchParams(location.search);
+const roomFromLink = params.get("room");
+const hostView = document.getElementById("hostView");
+const guestView = document.getElementById("guestView");
+const globalStatus = document.getElementById("globalStatus");
+let room = roomFromLink, pc = null, localStream = null, remoteStream = null, recorder = null, chunks = [];
+
+function status(message) { globalStatus.textContent = message; }
+function makePeer() {
+  pc = new RTCPeerConnection({iceServers:[{urls:"stun:stun.l.google.com:19302"}]});
+  pc.onicecandidate = e => { if(e.candidate) socket.emit("signal",{room,data:{type:"candidate",candidate:e.candidate}}); };
+  pc.ontrack = e => {
+    if (!remoteStream) remoteStream = new MediaStream();
+    remoteStream.addTrack(e.track);
+    const v = document.getElementById("remoteVideo");
+    v.srcObject = remoteStream; v.classList.remove("hidden");
+    document.getElementById("recordControls").classList.remove("hidden");
+    document.getElementById("hostStatus").textContent = "Guest is sharing live video and audio.";
+  };
+}
+if (roomFromLink) {
+  hostView.classList.add("hidden");
+  guestView.classList.remove("hidden");
+  socket.on("session-error", msg => status(msg));
+  socket.on("session-ended", () => { status("The host ended this session."); stopLocal(); });
+} else {
+  document.getElementById("createBtn").onclick = () => socket.emit("create-session");
+  socket.on("session-created", ({room:created}) => {
+    room = created;
+    const link = `${location.origin}/?room=${encodeURIComponent(room)}`;
+    document.getElementById("shareLink").value = link;
+    document.getElementById("hostSession").classList.remove("hidden");
+    status("Session created. Share the link with your guest.");
+  });
+  socket.on("guest-joined", async () => {
+    if (!pc) makePeer();
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    socket.emit("signal",{room,data:{type:"offer",sdp:pc.localDescription}});
+    document.getElementById("hostStatus").textContent = "Guest joined. Connecting securely…";
+  });
+  socket.on("session-ended", () => {
+    document.getElementById("hostStatus").textContent = "Session ended.";
+    if (pc) pc.close();
+  });
+  document.getElementById("copyBtn").onclick = async () => {
+    await navigator.clipboard.writeText(document.getElementById("shareLink").value);
+    status("Link copied. You can paste it into WhatsApp.");
+  };
+  document.getElementById("endBtn").onclick = () => {
+    socket.emit("end-session",{room}); if(pc)pc.close(); status("You ended the session.");
+  };
+  document.getElementById("recordBtn").onclick = () => {
+    if (!remoteStream || !remoteStream.getTracks().length) return;
+    chunks = [];
+    recorder = new MediaRecorder(remoteStream);
+    recorder.ondataavailable = e => { if(e.data.size) chunks.push(e.data); };
+    recorder.onstop = () => {
+      const blob = new Blob(chunks,{type:"video/webm"});
+      const url = URL.createObjectURL(blob);
+      const a = document.getElementById("downloadLink");
+      a.href = url; a.classList.remove("hidden");
+      document.getElementById("recordStatus").textContent = "Recording saved locally. Download it below.";
+    };
+    recorder.start();
+    document.getElementById("recordBtn").disabled = true;
+    document.getElementById("stopRecordBtn").disabled = false;
+    document.getElementById("recordStatus").textContent = "Recording is in progress. The guest should be told before recording begins.";
+  };
+  document.getElementById("stopRecordBtn").onclick = () => {
+    if(recorder && recorder.state!=="inactive") recorder.stop();
+    document.getElementById("recordBtn").disabled = false;
+    document.getElementById("stopRecordBtn").disabled = true;
+  };
+}
+document.getElementById("agree").onchange = e => document.getElementById("startShareBtn").disabled = !e.target.checked;
+document.getElementById("startShareBtn").onclick = async () => {
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({video:true,audio:true});
+    document.getElementById("selfVideo").srcObject = localStream;
+    document.getElementById("selfVideo").classList.remove("hidden");
+    document.getElementById("guestStopRow").classList.remove("hidden");
+    document.getElementById("startShareBtn").disabled = true;
+    makePeer();
+    localStream.getTracks().forEach(track => pc.addTrack(track,localStream));
+    socket.emit("join-session",{room});
+    status("You are sharing your camera and microphone. Select Stop sharing to leave.");
+  } catch(err) {
+    status("Camera/microphone access was not granted: " + err.message);
+  }
+};
+socket.on("joined-session", () => status("Connected to session. Waiting for the host…"));
+socket.on("signal", async ({type,sdp,candidate}) => {
+  if (!pc) makePeer();
+  try {
+    if(type==="offer") {
+      await pc.setRemoteDescription(sdp);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      socket.emit("signal",{room,data:{type:"answer",sdp:pc.localDescription}});
+    } else if(type==="answer") {
+      await pc.setRemoteDescription(sdp);
+    } else if(type==="candidate" && candidate) {
+      await pc.addIceCandidate(candidate);
+    }
+  } catch(err) { status("Connection issue: " + err.message); }
+});
+function stopLocal() {
+  if(localStream) localStream.getTracks().forEach(t=>t.stop());
+  if(pc) pc.close();
+  document.getElementById("selfVideo").srcObject = null;
+}
+document.getElementById("stopShareBtn").onclick = () => {
+  stopLocal(); socket.emit("end-session",{room}); status("You stopped sharing and left the session.");
+  document.getElementById("guestStopRow").classList.add("hidden");
+};
+</script>
+</body>
+</html>
